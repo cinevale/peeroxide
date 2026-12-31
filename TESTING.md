@@ -212,6 +212,7 @@ Passing result: Protomux framing and blind-relay control messages are byte-ident
 | Impostor announce | `cargo test -p peeroxide --test impostor_announce` | Integration | 2 |
 | Message size cap | `cargo test -p peeroxide --test max_message_len` | Integration | 1 |
 | Key firewall | `cargo test -p peeroxide --test firewall_keys` | Integration | 2 |
+| Remote address | `cargo test -p peeroxide --test remote_addr` | Integration | 1 |
 
 **Node helper**: `tests/node/hyperswarm-server.js` (spawned automatically by live interop test). Flags: `--remote-client` (the Node client skips the same-host LAN shortcut and reports `FIREWALL_UNKNOWN`, as a client behind a NAT on another network would; one more DHT node is started so it can classify its NAT) `--open-client` (the Node client's DHT node is reachable, like a peer with a public address, but ephemeral, so it reaches the server through relays) and `--direct-client` (persistent, reporting `FIREWALL_UNKNOWN` and skipping the LAN shortcut: on this small testnet it stores the server's announce and sends its handshake straight to the server; through a relay it would have to holepunch). A `stats` command returns the Node DHT's punch counters (`punches.open` / `consistent` / `random`), which the tests use to check which side dialled.
 
@@ -232,6 +233,7 @@ Passing result:
 - `impostor_announce`: only the holder of a key may take or drop the DHT's handshake routing and peer record for that key's target; another key announcing or unannouncing under it must not make the server unreachable (#69).
 - `max_message_len`: with `SwarmConfig::max_message_len` set, a message at the limit is read and one byte over fails the read, on the side that dialled and the side that accepted.
 - `firewall_keys`: a swarm server does not answer a handshake from a key `SwarmConfig::firewall_keys` refuses, and a swarm with that key does not connect to it, while an allowed key connects; a swarm client dials a server it allows, found on a topic, but neither that topic nor `join_peer` makes it dial one it refuses.
+- `remote_addr`: a swarm server's end of a link gives the client's address in `peer.remote_addr` for each way the server sets one up: dialling the client back (handshake sent straight to the server), from the client's first packet (handshake relayed to a server that is not firewalled), and holepunched (a firewalled server). The test's log confirms which way each link took.
 - `server_handshake_dedup::rust_client_connects_directly_to_firewalled_server`: a Rust client sends its handshake straight to a firewalled swarm server; the server dials it and data flows both ways (guards Rust to Rust direct connections against the server-side dial).
 
 ### Live Network Validation

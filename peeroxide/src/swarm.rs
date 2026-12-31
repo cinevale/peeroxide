@@ -2394,7 +2394,13 @@ impl SwarmActor {
                         }
                     };
 
-                    let conn = PeerConnection::new(ss, remote_pk, entry.udx_socket, None);
+                    let conn = PeerConnection::with_remote_addr(
+                        ss,
+                        remote_pk,
+                        addr,
+                        entry.udx_socket,
+                        None,
+                    );
                     if let Some(swarm_conn) =
                         SwarmConnection::new(conn, false, vec![], runtime, slot, max_message_len)
                     {
@@ -2585,17 +2591,22 @@ async fn create_server_connection(
 
     let stream = runtime.create_stream(local_stream_id).await?;
     apply_limits(&stream, limits);
+    // Where the client's end is: dialled, or learnt from its first packet.
+    let (addr_tx, mut addr_rx) = oneshot::channel();
     if dial {
         let ip = client_address.host.parse().map_err(|e| {
             SwarmError::Dht(peeroxide_dht::hyperdht::HyperDhtError::StreamEstablishment(
                 format!("invalid client address {}: {e}", client_address.host),
             ))
         })?;
-        stream
-            .connect(&socket, remote_id, SocketAddr::new(ip, client_address.port))
-            .await?;
+        let addr = SocketAddr::new(ip, client_address.port);
+        stream.connect(&socket, remote_id, addr).await?;
+        let _ = addr_tx.send(addr);
     } else {
-        stream.set_firewall_hook(&socket, remote_id, |_, _, _| true)?;
+        stream.set_firewall_hook(&socket, remote_id, move |_, port, ip| {
+            let _ = addr_tx.send(SocketAddr::new(ip, port));
+            true
+        })?;
     }
 
     let async_stream = stream.into_async_stream();
@@ -2610,7 +2621,9 @@ async fn create_server_connection(
     .await
     .map_err(|e| SwarmError::Dht(peeroxide_dht::hyperdht::HyperDhtError::SecretStream(e)))?;
 
-    let conn = PeerConnection::new(ss, noise_result.remote_public_key, socket, None);
+    let mut conn = PeerConnection::new(ss, noise_result.remote_public_key, socket, None);
+    // The stream is up, so its first packet has arrived and the hook has run.
+    conn.remote_addr = addr_rx.try_recv().ok();
     Ok((conn, runtime))
 }
 
