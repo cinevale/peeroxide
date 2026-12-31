@@ -37,8 +37,9 @@ type Blake2bMac256 = Blake2bMac<U32>;
 /// Size of the ID header body: 32-byte stream ID + 24-byte secretstream header.
 const IDHEADERBYTES: usize = HEADERBYTES + 32;
 
-/// Maximum message body that fits in a 3-byte LE length prefix.
-const MAX_MESSAGE_LEN: usize = 0xFF_FF_FF; // 16,777,215
+/// Maximum message body that fits in a 3-byte LE length prefix, and the
+/// default [`SecretStream::set_max_message_len`].
+pub const MAX_MESSAGE_LEN: usize = 0xFF_FF_FF; // 16,777,215
 
 /// Largest frame accepted before the peer is authenticated: the Noise
 /// handshake messages and the ID header, none of which is more than a few
@@ -103,8 +104,9 @@ pub enum SecretStreamError {
     #[error("stream ID mismatch: remote peer sent wrong identity")]
     StreamIdMismatch,
 
-    /// The framed message exceeded the maximum allowed length.
-    #[error("message too large: {len} bytes exceeds maximum {MAX_MESSAGE_LEN}")]
+    /// The framed message exceeded the maximum allowed length: the frame
+    /// limit on write, or [`SecretStream::set_max_message_len`] on read.
+    #[error("message too large: {len} bytes exceeds the maximum message length")]
     MessageTooLarge {
         /// The length of the oversized message in bytes.
         len: usize,
@@ -132,6 +134,7 @@ pub struct SecretStream<T> {
     remote_public_key: [u8; 32],
     handshake_hash: [u8; 64],
     is_initiator: bool,
+    max_message_len: usize,
 }
 
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
@@ -238,6 +241,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
             remote_public_key: hr.remote_public_key,
             handshake_hash: hr.handshake_hash,
             is_initiator,
+            max_message_len: MAX_MESSAGE_LEN,
         })
     }
 
@@ -293,6 +297,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
             remote_public_key,
             handshake_hash,
             is_initiator,
+            max_message_len: MAX_MESSAGE_LEN,
         })
     }
 
@@ -317,7 +322,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
     /// is read.
     pub async fn read(&mut self) -> Result<Option<Vec<u8>>, SecretStreamError> {
         loop {
-            let msg = match read_frame(&mut self.raw).await? {
+            let msg = match read_frame(&mut self.raw, self.max_message_len).await? {
                 Some(m) => m,
                 None => return Ok(None),
             };
@@ -354,6 +359,16 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
         self.is_initiator
     }
 
+    /// Refuse received messages longer than `len` bytes (encrypted, so 17
+    /// more than the plaintext). A frame declaring more fails the read with
+    /// [`SecretStreamError::MessageTooLarge`] before any of its body is
+    /// read, so a peer cannot make this side hold more than `len` bytes for
+    /// one message. Default [`MAX_MESSAGE_LEN`], the most the framing allows.
+    /// Applies to the halves of [`into_split`](Self::into_split) too.
+    pub fn set_max_message_len(&mut self, len: usize) {
+        self.max_message_len = len;
+    }
+
     /// The underlying transport: where to reach what it offers besides
     /// reading and writing, such as the limit on a UDX stream's read buffer.
     pub fn get_ref(&self) -> &T {
@@ -385,6 +400,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
             SecretStreamReadHalf {
                 raw: read_raw,
                 decrypt: self.decrypt,
+                max_message_len: self.max_message_len,
             },
             SecretStreamWriteHalf {
                 raw: write_raw,
@@ -403,6 +419,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
 pub struct SecretStreamReadHalf<R> {
     raw: R,
     decrypt: secretstream::Pull,
+    max_message_len: usize,
 }
 
 impl<R: AsyncRead + Unpin + Send> SecretStreamReadHalf<R> {
@@ -414,7 +431,7 @@ impl<R: AsyncRead + Unpin + Send> SecretStreamReadHalf<R> {
     /// [`SecretStream::read`].
     pub async fn read(&mut self) -> Result<Option<Vec<u8>>, SecretStreamError> {
         loop {
-            let msg = match read_frame(&mut self.raw).await? {
+            let msg = match read_frame(&mut self.raw, self.max_message_len).await? {
                 Some(m) => m,
                 None => return Ok(None),
             };
@@ -531,14 +548,16 @@ async fn write_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Read a length-prefixed frame.
+/// Read a length-prefixed frame, failing on one that declares more than
+/// `max_len` bytes.
 ///
 /// Returns `Ok(None)` on clean EOF (zero bytes read for the length header).
 /// Returns `Err(UnexpectedEof)` if EOF occurs mid-message.
 async fn read_frame<R: AsyncRead + Unpin>(
     r: &mut R,
+    max_len: usize,
 ) -> Result<Option<Vec<u8>>, SecretStreamError> {
-    read_frame_up_to(r, MAX_MESSAGE_LEN).await
+    read_frame_up_to(r, max_len, |len| SecretStreamError::MessageTooLarge { len }).await
 }
 
 /// Read a frame sent before the peer is authenticated, failing on one that
@@ -546,12 +565,16 @@ async fn read_frame<R: AsyncRead + Unpin>(
 async fn read_handshake_frame<R: AsyncRead + Unpin>(
     r: &mut R,
 ) -> Result<Option<Vec<u8>>, SecretStreamError> {
-    read_frame_up_to(r, MAX_HANDSHAKE_FRAME_LEN).await
+    read_frame_up_to(r, MAX_HANDSHAKE_FRAME_LEN, |len| {
+        SecretStreamError::HandshakeFrameTooLarge { len }
+    })
+    .await
 }
 
 async fn read_frame_up_to<R: AsyncRead + Unpin>(
     r: &mut R,
     max_len: usize,
+    too_large: fn(usize) -> SecretStreamError,
 ) -> Result<Option<Vec<u8>>, SecretStreamError> {
     let mut header = [0u8; 3];
     match r.read_exact(&mut header).await {
@@ -562,7 +585,7 @@ async fn read_frame_up_to<R: AsyncRead + Unpin>(
 
     let len = header[0] as usize | (header[1] as usize) << 8 | (header[2] as usize) << 16;
     if len > max_len {
-        return Err(SecretStreamError::HandshakeFrameTooLarge { len });
+        return Err(too_large(len));
     }
 
     // Double the buffer as each part of the body arrives.
@@ -639,7 +662,7 @@ mod tests {
             assert_eq!(buf[2], 0);
 
             let mut cursor = std::io::Cursor::new(buf);
-            let result = read_frame(&mut cursor).await.unwrap();
+            let result = read_frame(&mut cursor, MAX_MESSAGE_LEN).await.unwrap();
             assert_eq!(result.as_deref(), Some(data.as_slice()));
         });
     }
@@ -692,7 +715,7 @@ mod tests {
     fn frame_eof_returns_none() {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let mut cursor = std::io::Cursor::new(Vec::<u8>::new());
-            let result = read_frame(&mut cursor).await.unwrap();
+            let result = read_frame(&mut cursor, MAX_MESSAGE_LEN).await.unwrap();
             assert!(result.is_none());
         });
     }
@@ -704,7 +727,11 @@ mod tests {
             let mut buf = Vec::new();
             write_frame(&mut buf, &data).await.unwrap();
             let mut cursor = std::io::Cursor::new(buf);
-            assert_eq!(read_frame(&mut cursor).await.unwrap(), Some(data), "{len}");
+            assert_eq!(
+                read_frame(&mut cursor, MAX_MESSAGE_LEN).await.unwrap(),
+                Some(data),
+                "{len}"
+            );
         }
 
         // Cut short past the first allocation.
@@ -713,7 +740,7 @@ mod tests {
         buf.truncate(3 + 2 * INITIAL_FRAME_ALLOC);
         let mut cursor = std::io::Cursor::new(buf);
         assert!(matches!(
-            read_frame(&mut cursor).await,
+            read_frame(&mut cursor, MAX_MESSAGE_LEN).await,
             Err(SecretStreamError::UnexpectedEof)
         ));
     }
@@ -893,6 +920,35 @@ mod tests {
 
         assert!(client.is_initiator());
         assert!(!server.is_initiator());
+    }
+
+    #[tokio::test]
+    async fn a_message_over_the_set_maximum_fails_the_read_before_its_body() {
+        let (client_stream, server_stream) = tokio::io::duplex(8192);
+        let (client, server) = tokio::join!(
+            SecretStream::from_session(true, client_stream, [1; 32], [2; 32], [3; 64], [4; 32]),
+            SecretStream::from_session(false, server_stream, [2; 32], [1; 32], [3; 64], [4; 32]),
+        );
+        let (mut client, mut server) = (client.unwrap(), server.unwrap());
+        server.set_max_message_len(1024);
+
+        // At the limit: 1007 bytes of plaintext are 1024 on the wire.
+        client.write(&[7u8; 1024 - ABYTES]).await.unwrap();
+        assert_eq!(server.read().await.unwrap(), Some(vec![7u8; 1024 - ABYTES]));
+
+        // Over it, through a split read half: a length of 1025 and no body.
+        let (mut server_rd, _server_wr) = server.into_split();
+        // The transport stays open, so a read that took the length would wait.
+        let mut raw = client.into_inner();
+        raw.write_all(&[0x01, 0x04, 0x00]).await.unwrap();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), server_rd.read())
+            .await
+            .expect("the read waited for the body")
+            .expect_err("the read accepted the frame");
+        assert!(
+            matches!(err, SecretStreamError::MessageTooLarge { len: 1025 }),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]

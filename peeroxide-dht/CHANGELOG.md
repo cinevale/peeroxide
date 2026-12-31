@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `SecretStream::set_max_message_len` and the public `secret_stream::MAX_MESSAGE_LEN` (its default, 16 MiB, the most the framing allows): a received frame declaring more fails the read with `SecretStreamError::MessageTooLarge` before any of its body is read. The halves of `into_split` keep the limit. `MessageTooLarge`'s message no longer names 16 MiB.
+
 ## [1.8.3](https://github.com/Rightbracket/peeroxide/compare/peeroxide-dht-v1.8.2...peeroxide-dht-v1.8.3) - 2026-11-23
 
 ### Fixed

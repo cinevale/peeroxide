@@ -168,7 +168,8 @@ pub struct SwarmConfig {
     /// until the reader takes it, as Node.js does. See
     /// [`ConnectOpts::read_buffer_limit`](peeroxide_dht::hyperdht::ConnectOpts::read_buffer_limit)
     /// for what the limit costs, and for the memory it does not cover: a
-    /// message being received can take up to 16 MiB more.
+    /// message being received can take up to
+    /// [`max_message_len`](Self::max_message_len) more.
     pub read_buffer_limit: Option<u32>,
     /// The most memory each connection's stream holds written and not yet
     /// acknowledged, in bytes, or `None` for no limit beyond the remote's
@@ -194,8 +195,19 @@ pub struct SwarmConfig {
     /// to the relay, which under a budget is given [`MIN_STREAM_LIMIT`] in
     /// each direction: the budget then holds to within `max_peers` × 128 KiB.
     /// Not covered: a connection receiving a message holds it whole, up to
-    /// 16 MiB, on top of its stream's buffers.
+    /// [`max_message_len`](Self::max_message_len), on top of its stream's
+    /// buffers.
     pub memory_budget: Option<u64>,
+    /// The longest message, in bytes as sent (17 more than the plaintext),
+    /// that a connection receives. Default
+    /// [`MAX_MESSAGE_LEN`](peeroxide_dht::secret_stream::MAX_MESSAGE_LEN),
+    /// 16 MiB, the most the framing allows.
+    ///
+    /// A longer one fails the read on that connection's stream with
+    /// [`SecretStreamError::MessageTooLarge`](peeroxide_dht::secret_stream::SecretStreamError::MessageTooLarge)
+    /// as soon as its length arrives, before any of its body is held. See
+    /// [`SecretStream::set_max_message_len`].
+    pub max_message_len: usize,
 }
 
 impl Default for SwarmConfig {
@@ -212,6 +224,7 @@ impl Default for SwarmConfig {
             read_buffer_limit: Some(peeroxide_dht::hyperdht::DEFAULT_READ_BUFFER_LIMIT),
             write_buffer_limit: Some(peeroxide_dht::hyperdht::DEFAULT_WRITE_BUFFER_LIMIT),
             memory_budget: None,
+            max_message_len: peeroxide_dht::secret_stream::MAX_MESSAGE_LEN,
         }
     }
 }
@@ -247,7 +260,7 @@ impl SwarmConfig {
     /// over 200 ms.
     ///
     /// Not included: a connection receiving a message holds it whole, up to
-    /// 16 MiB, on top of the above.
+    /// [`max_message_len`](Self::max_message_len), on top of the above.
     ///
     /// Everything else is as in [`SwarmConfig::default`]. Fields can be
     /// changed afterwards; raising `max_peers` keeps the 8 MiB budget and
@@ -274,7 +287,7 @@ impl SwarmConfig {
     /// about 9.9 MB/s over a 100 ms round trip, 4.9 MB/s over 200 ms.
     ///
     /// Not included: a connection receiving a message holds it whole, up to
-    /// 16 MiB, on top of the above.
+    /// [`max_message_len`](Self::max_message_len), on top of the above.
     ///
     /// Everything else is as in [`SwarmConfig::default`].
     pub fn mobile() -> Self {
@@ -391,12 +404,14 @@ impl SwarmConnection {
     /// `None`, its stream destroyed, if a newer connection with the same peer
     /// replaced it while it was being set up.
     fn new(
-        peer: PeerConnection,
+        mut peer: PeerConnection,
         is_initiator: bool,
         topics: Vec<[u8; 32]>,
         runtime: UdxRuntime,
         slot: ConnectionSlot,
+        max_message_len: usize,
     ) -> Option<Self> {
+        peer.stream.set_max_message_len(max_message_len);
         let stream = peer.stream.get_ref().handle();
         if !slot.attach(stream.clone()) {
             stream.destroy();
@@ -628,6 +643,7 @@ struct ActorConfig {
     local_connection: bool,
     limits: StreamLimits,
     relay_control_limits: StreamLimits,
+    max_message_len: usize,
 }
 
 struct SwarmActor {
@@ -899,6 +915,7 @@ pub async fn spawn(
             local_connection: config.local_connection,
             limits,
             relay_control_limits,
+            max_message_len: config.max_message_len,
         },
         runtime_handle: runtime.handle(),
         local_port: primary_socket_port,
@@ -1559,7 +1576,14 @@ impl SwarmActor {
                     vec![]
                 };
 
-                if let Some(swarm_conn) = SwarmConnection::new(conn, true, topics, runtime, slot) {
+                if let Some(swarm_conn) = SwarmConnection::new(
+                    conn,
+                    true,
+                    topics,
+                    runtime,
+                    slot,
+                    self.config.max_message_len,
+                ) {
                     match self.conn_tx.try_send(swarm_conn) {
                         Ok(()) => {}
                         // It waits for room elsewhere, its slot held: it may
@@ -1901,6 +1925,7 @@ impl SwarmActor {
         let slot = self.connections.add(remote_pk, false);
 
         let conn_tx = self.conn_tx.clone();
+        let max_message_len = self.config.max_message_len;
 
         if let (Some(relay_pk), Some(token)) = (self.config.relay_through, relay_token) {
             let dht = self.dht.clone();
@@ -1927,7 +1952,14 @@ impl SwarmActor {
                 .await
                 {
                     Ok((conn, runtime)) => {
-                        if let Some(swarm_conn) = SwarmConnection::new(conn, false, vec![], runtime, slot) {
+                        if let Some(swarm_conn) = SwarmConnection::new(
+                            conn,
+                            false,
+                            vec![],
+                            runtime,
+                            slot,
+                            max_message_len,
+                        ) {
                             deliver(conn_tx, swarm_conn).await;
                         }
                     }
@@ -1959,7 +1991,14 @@ impl SwarmActor {
                 .await
                 {
                     Ok((conn, runtime)) => {
-                        if let Some(swarm_conn) = SwarmConnection::new(conn, false, vec![], runtime, slot) {
+                        if let Some(swarm_conn) = SwarmConnection::new(
+                            conn,
+                            false,
+                            vec![],
+                            runtime,
+                            slot,
+                            max_message_len,
+                        ) {
                             deliver(conn_tx, swarm_conn).await;
                         }
                     }
@@ -2299,6 +2338,7 @@ impl SwarmActor {
                 let runtime = UdxRuntime::shared(self.runtime_handle.clone());
                 let conn_tx = self.conn_tx.clone();
                 let remote_pk = entry.remote_pk;
+                let max_message_len = self.config.max_message_len;
 
                 tokio::spawn(async move {
                     let async_stream = entry.udx_stream.into_async_stream();
@@ -2324,7 +2364,9 @@ impl SwarmActor {
                     };
 
                     let conn = PeerConnection::new(ss, remote_pk, entry.udx_socket, None);
-                    if let Some(swarm_conn) = SwarmConnection::new(conn, false, vec![], runtime, slot) {
+                    if let Some(swarm_conn) =
+                        SwarmConnection::new(conn, false, vec![], runtime, slot, max_message_len)
+                    {
                         deliver(conn_tx, swarm_conn).await;
                     }
                 });

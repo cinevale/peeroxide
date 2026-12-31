@@ -43,7 +43,7 @@ Commands that connect to peers use the library's default limits: `announce` and 
 | Read buffer limit | 8 MiB (`DEFAULT_READ_BUFFER_LIMIT`) | Most a stream holds for its reader. A remote can't make it hold more however slowly the reader reads, e.g. when `cp` writes to a slow disk |
 | Write buffer limit | 8 MiB (`DEFAULT_WRITE_BUFFER_LIMIT`) | Most a stream holds written and not yet acknowledged |
 | Peers per swarm (`max_peers`) | 64 | `announce` and `cp` only. With the defaults, read buffers across all connections are bounded at 512 MiB |
-| Message being received | up to 16 MiB | The encrypted stream holds each message whole as it arrives; this is on top of the buffer limits |
+| Message being received | up to 16 MiB (`SwarmConfig::max_message_len`) | The encrypted stream holds each message whole as it arrives; this is on top of the buffer limits |
 
 The limits also bound speed: a connection moves at most about **0.94 × limit ÷ round trip** in each direction, about 79 MB/s at 8 MiB over a 100 ms round trip. A remote on Node.js advertises a 4 MiB window, about 36 MB/s over 100 ms.
 
