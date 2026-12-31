@@ -150,6 +150,13 @@ impl NoiseWrap {
         })
     }
 
+    /// The remote's static public key, once known: from the start for an
+    /// initiator, and once [`recv`](Self::recv) has read the first message
+    /// for a responder, before it sends its reply.
+    pub fn remote_public_key(&self) -> Option<&[u8; 32]> {
+        self.handshake.remote_static_key()
+    }
+
     /// Whether the handshake is complete (both messages exchanged).
     pub fn complete(&self) -> bool {
         self.handshake.complete()

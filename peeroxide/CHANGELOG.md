@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `SwarmConfig::max_message_len`: the longest message a swarm's connections receive, 16 MiB by default as before. A longer one fails the read on that connection as soon as its length arrives, before any of its body is held, so a peer cannot make a connection hold more than that for one message.
+- `SwarmConfig::firewall_keys`: refuse peers by public key, as Node's hyperswarm `firewall` does. A refused key's handshake gets no reply, and a refused key is not dialled, found on a topic or joined by key. `None` by default, refusing none.
 
 ## [1.8.3](https://github.com/Rightbracket/peeroxide/compare/peeroxide-v1.8.2...peeroxide-v1.8.3) - 2026-11-23
 

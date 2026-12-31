@@ -208,6 +208,18 @@ pub struct SwarmConfig {
     /// as soon as its length arrives, before any of its body is held. See
     /// [`SecretStream::set_max_message_len`].
     pub max_message_len: usize,
+    /// Peers refused by their public key, or `None`, the default, to refuse
+    /// none. Called with a remote's key; `true` refuses it, as Node's
+    /// hyperswarm `firewall(remotePublicKey)` does.
+    ///
+    /// A refused key's handshake gets no reply, and a refused key is not
+    /// dialled, whether found on a topic or joined with
+    /// [`SwarmHandle::join_peer`]. It is asked again at each handshake and
+    /// each dial, so its answer may change; connections already made are
+    /// left as they are. Not the same as [`firewall`](Self::firewall), the
+    /// NAT type sent in handshakes.
+    #[allow(clippy::type_complexity)] // spelled out so users see the closure's signature
+    pub firewall_keys: Option<Arc<dyn Fn(&[u8; 32]) -> bool + Send + Sync>>,
 }
 
 impl Default for SwarmConfig {
@@ -225,6 +237,7 @@ impl Default for SwarmConfig {
             write_buffer_limit: Some(peeroxide_dht::hyperdht::DEFAULT_WRITE_BUFFER_LIMIT),
             memory_budget: None,
             max_message_len: peeroxide_dht::secret_stream::MAX_MESSAGE_LEN,
+            firewall_keys: None,
         }
     }
 }
@@ -644,6 +657,8 @@ struct ActorConfig {
     limits: StreamLimits,
     relay_control_limits: StreamLimits,
     max_message_len: usize,
+    #[allow(clippy::type_complexity)]
+    firewall_keys: Option<Arc<dyn Fn(&[u8; 32]) -> bool + Send + Sync>>,
 }
 
 struct SwarmActor {
@@ -916,6 +931,7 @@ pub async fn spawn(
             limits,
             relay_control_limits,
             max_message_len: config.max_message_len,
+            firewall_keys: config.firewall_keys,
         },
         runtime_handle: runtime.handle(),
         local_port: primary_socket_port,
@@ -1435,13 +1451,14 @@ impl SwarmActor {
                 order(b).cmp(&order(a))
             });
 
-            // A peer that has since connected, been banned, or lost the last
-            // topic it was found on is not dialled.
+            // A peer that has since connected, been banned or refused, or
+            // lost the last topic it was found on is not dialled.
             let stale: HashSet<[u8; 32]> = self
                 .queue
                 .iter()
                 .filter(|pk| {
                     self.connections.has(pk)
+                        || self.refuses(pk)
                         || self.peers.get(*pk).is_none_or(|info| {
                             info.banned || (info.topics.is_empty() && !info.explicit)
                         })
@@ -1733,6 +1750,12 @@ impl SwarmActor {
             return;
         }
 
+        if nw.remote_public_key().is_some_and(|pk| self.refuses(pk)) {
+            tracing::debug!("server handshake: key refused by firewall_keys");
+            let _ = reply_tx.send(None);
+            return;
+        }
+
         let client_address = initial_client_address;
 
         let local_stream_id = next_stream_id();
@@ -2009,6 +2032,14 @@ impl SwarmActor {
                 }
             });
         }
+    }
+
+    /// Whether `firewall_keys` refuses `pk`.
+    fn refuses(&self, pk: &[u8; 32]) -> bool {
+        self.config
+            .firewall_keys
+            .as_ref()
+            .is_some_and(|refuse| refuse(pk))
     }
 
     /// Whether `join` is the topic's join in force.
